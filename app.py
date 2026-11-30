@@ -1,6 +1,7 @@
 from contextlib import contextmanager
-import csv, hmac, io, json, os, secrets, sqlite3, threading, time
+import csv, hmac, io, json, os, secrets, socket, sqlite3, threading, time
 from datetime import datetime, timedelta
+from urllib.parse import quote
 import requests
 from flask import Flask, Response, flash, jsonify, redirect, render_template_string, request, url_for
 
@@ -16,6 +17,7 @@ DEFAULTS = {
     "etp_url": "http://192.168.1.100:8081", "etp_user": "", "etp_pass": "",
     "erp_url": "http://localhost:8000", "erp_key": "", "erp_secret": "",
     "employee_field": "attendance_device_id",  # Employee field holding the ETP emp_code
+    "shifts": "[]", "shift_names": "[]",  # Shift Types whose Last Sync of Checkin we move (JSON lists); the second is what "Load shifts" found
     "start_date": datetime.now().strftime("%Y-%m-%d"),  # first sync pulls from here
     "interval_min": "5", "auto_sync": "0", "last_sync": "", "lookback_days": "1", "alt_inout": "0", "min_gap": "0",
     "webhook_token": secrets.token_urlsafe(16), "last_ok_sync": "",
@@ -155,6 +157,66 @@ def push_row(c, row, run_id):
     return res[0], down
 
 
+def shift_url(c, shift=""):
+    return c["erp_url"].rstrip("/") + "/api/resource/Shift Type" + ("/" + quote(shift, safe="") if shift else "")
+
+
+REPORT_SYNC_PATH = "/api/method/kintech_hrms.api.v1.device_sync.report_sync"
+APP_ID = "easytimepro"  # one "Device Sync" row per (this app, shift) in Frappe; it moves each shift to the OLDEST of its rows, so a slower app is never overtaken
+
+
+FORGET_SYNC_PATH = "/api/method/kintech_hrms.api.v1.device_sync.forget_sync"
+
+
+def forget_shifts(c, shifts):
+    """Take this app out of the given shifts in Frappe, so its old report stops holding them back. -> note about failures, or ''."""
+    h, fails = {"Authorization": f"token {c['erp_key']}:{c['erp_secret']}"}, []
+    for shift in sorted(shifts):
+        try:
+            http.post(c["erp_url"].rstrip("/") + FORGET_SYNC_PATH, headers=h, timeout=30, json={"device_id": f"{APP_ID}:{shift}"}).raise_for_status()
+        except Exception as e:  # the row can also be deleted by hand in Device Sync
+            app.logger.error("Could not remove %s:%s from Frappe: %s", APP_ID, shift, e)
+            fails.append(f"{shift} ({e})")
+    return "Could not remove from Frappe: " + ", ".join(fails) + ". Delete its Device Sync row there." if fails else ""
+
+
+def machines_synced_upto(c):
+    """Oldest "last_activity" of the Easy TimePro machines: the machine silent longest.
+
+    The sync time says when this app read Easy TimePro, not when the machines last sent their punches to it: a machine
+    offline for days would still show everything as in. -> datetime. Raises when no machine reports an activity time."""
+    h = {"Authorization": "JWT " + etp_token(c)}
+    params, seen = {"page_size": 200, "page": 1}, []
+    while True:
+        r = http.get(c["etp_url"].rstrip("/") + "/iclock/api/terminals/", headers=h, params=params, timeout=30)
+        r.raise_for_status()
+        j = r.json()
+        for t in j["data"]:
+            if t.get("last_activity"):
+                seen.append(datetime.strptime(str(t["last_activity"])[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S"))
+            else:  # never seen: it cannot have sent anything, so nothing is known to be in
+                raise ValueError(f"machine {t.get('alias') or t.get('sn')} has no last activity")
+        if not j.get("next"):
+            break
+        params["page"] += 1
+    if not seen:
+        raise ValueError("Easy TimePro lists no machines")
+    return min(seen)
+
+
+def update_shifts(c, upto):
+    """Tell Frappe the chosen Shift Types are fully synced up to upto (YYYY-MM-DD HH:MM:SS, site local time). -> note about failures, or ''."""
+    h, fails = {"Authorization": f"token {c['erp_key']}:{c['erp_secret']}"}, []
+    for shift in json.loads(c["shifts"] or "[]"):
+        try:
+            http.post(c["erp_url"].rstrip("/") + REPORT_SYNC_PATH, headers=h, timeout=30,
+                      json={"device_id": f"{APP_ID}:{shift}", "shift": shift, "synced_upto": upto[:19]}).raise_for_status()
+        except Exception as e:  # not a sync failure: the next run sends a later time
+            app.logger.error("Last Sync of Checkin not updated for %r: %s", shift, e)
+            fails.append(f"{shift} ({e})")
+    return "Last Sync of Checkin not updated for " + ", ".join(fails) if fails else ""
+
+
 def coord(v, limit):
     if v in (None, ""):
         return None
@@ -242,6 +304,7 @@ def sync(trigger="manual", fetch=True, fetched=0):
             run_id = d.execute("INSERT INTO sync_run(started, trigger) VALUES(?,?)", (started, trigger)).lastrowid
         n = {"ok": 0, "duplicate": 0, "error": 0}
         note, ok = "", True
+        bad = 0
         if fetch:
             try:
                 since = c["start_date"] + " 00:00:00"
@@ -272,6 +335,13 @@ def sync(trigger="manual", fetch=True, fetched=0):
             note, ok = (note + f" Push failed: {e}").strip()[:300], False
         if ok and not n["error"]:
             set_cfg(last_ok_sync=now())  # "last sync" on the dashboard: only when every punch got through
+        if fetch and ok and not n["error"] and not bad and json.loads(c["shifts"] or "[]"):  # whole window pulled (up to the end_time sent to Easy TimePro) and every punch is in ERPNext: report how far the chosen shifts are in
+            try:
+                upto = min(started, machines_synced_upto(c).strftime("%Y-%m-%d %H:%M:%S"))  # a machine that has not sent its punches for days holds the shifts back
+                note = f"{note} {update_shifts(c, upto)}".strip()[:300]
+            except Exception as e:  # not a sync failure: the next run tries again
+                app.logger.error("Machine activity unknown: %s", e)
+                note = f"{note} Shifts not updated, machine activity unknown: {e}".strip()[:300]
         with db() as d:
             d.execute("UPDATE sync_run SET finished=?, fetched=?, ok=?, duplicate=?, error=?, note=? WHERE id=?",
                       (now(), fetched, n["ok"], n["duplicate"], n["error"], note, run_id))
@@ -425,13 +495,16 @@ button:hover,.btn:hover{opacity:.9}button:disabled{opacity:.55;cursor:default}bu
 <section class=panel><h3>In / Out</h3>
 <label style="color:var(--ink)"><input type=checkbox name=alt_inout value=1 {{'checked' if c.alt_inout=='1'}} onchange="document.getElementById('gapbox').style.display=this.checked?'':'none'" style="width:auto;height:auto;vertical-align:-2px;margin-right:6px"><input type=hidden name=alt_inout value=0>Alternate IN / OUT<small style="color:var(--mut)">Ignore Easy TimePro's punch state and mark each person's punches of the day IN, OUT, IN, OUT… in time order.</small></label>
 <label id=gapbox style="{{'' if c.alt_inout=='1' else 'display:none'}}">Same In / Out within (minutes)<input type=number min=0 name=min_gap value="{{c.min_gap}}"><small>Punches by the same person within this many minutes of the first one get the same In / Out (09:00 In, 09:02 In, then the next punch after that is Out). Use 0 to switch it off.</small></label></section>
+<section class=panel><h3>Shift Types to update</h3><p class=sub>After a sync in which every punch reached ERPNext, “Last Sync of Checkin” of the selected Shift Types is reported to ERPNext as synced up to the start of that sync. ERPNext moves a shift only as far as the slowest of its machines and apps, and never backwards. Hold Ctrl to select several. Press “Save and load shifts” to list the Shift Types of the ERPNext site.</p>
+<input type=hidden name=shifts_shown value=1>
+<label style="margin-top:8px"><select name=shifts multiple size=6 style="height:auto;padding:6px 8px">{% for s in shift_names %}<option value="{{s}}" {{'selected' if s in chosen}}>{{s}}{% endfor %}</select></label></section>
 <section class=panel><h3>Schedule</h3><div class=two>
 <label>Auto sync<select name=auto_sync><option value=1 {{'selected' if c.auto_sync=='1'}}>On<option value=0 {{'selected' if c.auto_sync!='1'}}>Off</select></label>
 <label>Run every (minutes)<input type=number min=1 name=interval_min value="{{c.interval_min}}"></label>
 <label>Re-read the last (days)<input type=number min=0 name=lookback_days value="{{c.lookback_days}}"><small>Each sync also re-reads this many days before the last sync, to catch punches that reached Easy TimePro late (for example from a machine that was offline). Punches already stored are skipped. Use 0 to switch it off.</small></label></div></section>
 <section class=panel><h3>Receive punches from Easy TimePro</h3><p class=sub>If the server can push punches to a URL, point it here with a POST (click to select):</p>
 <label style="margin-top:8px"><input readonly onclick="this.select()" value="{{request.host_url}}api/punches?token={{c.webhook_token}}"></label></section>
-<div class=bar2><button>Save</button><button class=alt formaction="{{url_for('test')}}">Save and test connections</button></div></form>
+<div class=bar2><button>Save</button><button class=alt formaction="{{url_for('test')}}">Save and test connections</button><button class=alt formaction="{{url_for('load_shifts')}}">Save and load shifts</button></div></form>
 {% endif %}
 {% if running and page in ('dash','runs') %}<script>setTimeout(()=>location.reload(),3000)</script>{% endif %}
 </main></body></html>"""
@@ -562,7 +635,13 @@ def save_form():
             f.pop(secret, None)
     if f.get("start_date") and f["start_date"] != cfg()["start_date"]:
         f["last_sync"] = ""  # new start date -> next sync re-pulls from it (already-pushed punches are skipped)
+    removed = set()
+    if "shifts_shown" in f:  # the select was on the page: nothing ticked means none, not "unchanged"
+        removed = set(json.loads(cfg()["shifts"] or "[]")) - set(request.form.getlist("shifts"))
+        f["shifts"] = json.dumps(request.form.getlist("shifts"))
     set_cfg(**{k: v.strip() for k, v in f.items() if k in DEFAULTS})
+    if removed and (note := forget_shifts(cfg(), removed)):  # an unticked shift must not stay held back by this app's old report
+        flash(note)
 
 
 @app.route("/config", methods=["GET", "POST"])
@@ -571,7 +650,35 @@ def cfg_page():
         save_form()
         flash("Saved")
         return redirect(url_for("cfg_page"))
-    return render("cfg")
+    c = cfg()
+    if c["erp_key"] and c["erp_secret"]:  # the shift list comes straight from ERPNext; a slow or unreachable site just keeps the last list
+        try:
+            fetch_shifts(c, 5)
+            c = cfg()
+        except Exception:
+            pass
+    chosen = json.loads(c["shifts"])
+    return render("cfg", chosen=chosen, shift_names=sorted(set(json.loads(c["shift_names"])) | set(chosen)))
+
+
+def fetch_shifts(c, timeout=30):
+    """Names of all Shift Types on the ERPNext site; also remembered in Settings."""
+    r = http.get(shift_url(c), headers={"Authorization": f"token {c['erp_key']}:{c['erp_secret']}"},
+                 params={"fields": '["name"]', "limit_page_length": 0}, timeout=timeout)
+    r.raise_for_status()
+    names = [s["name"] for s in r.json()["data"]]
+    set_cfg(shift_names=json.dumps(names))
+    return names
+
+
+@app.route("/shifts/load", methods=["POST"])
+def load_shifts():
+    save_form()
+    try:
+        flash(f"Found {len(fetch_shifts(cfg()))} Shift Types. Select the ones to update and press Save.")
+    except Exception as e:
+        flash(f"Could not load Shift Types from ERPNext: {e}")
+    return redirect(url_for("cfg_page"))
 
 
 
@@ -593,8 +700,28 @@ def test():
     return redirect(url_for("cfg_page"))
 
 
+def banner(port):
+    """Print where this app can be opened and what it talks to (no passwords, keys or tokens), so app.log shows it after every start."""
+    c = cfg()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))  # sends nothing: only picks this PC's LAN address
+            lan = s.getsockname()[0]
+    except OSError:
+        lan = ""
+    host = lan or "localhost"
+    rows = [("Open here", f"http://localhost:{port}")] + ([("Open on LAN", f"http://{lan}:{port}")] if lan else []) + [
+        ("Punch API", f"POST http://{host}:{port}/api/punches?token=<token in Settings>"),
+        ("ERPNext", c["erp_url"]),
+        ("Easy TimePro", c["etp_url"]),
+        ("Auto sync", f"on, every {c['interval_min']} min" if c["auto_sync"] == "1" else "off"),
+        ("Shifts", ", ".join(json.loads(c["shifts"] or "[]")) or "none selected")]
+    print(f"Attendance Sync (Easy TimePro -> ERPNext) started {now()}", *[f"  {k:<14}{v}" for k, v in rows], sep="\n", flush=True)
+
+
 init()
 if __name__ == "__main__":
+    banner(5000)
     threading.Thread(target=scheduler, daemon=True).start()
     from waitress import serve
     serve(app, host="0.0.0.0", port=5000)
