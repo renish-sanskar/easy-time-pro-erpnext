@@ -16,6 +16,7 @@ http = requests.Session()  # reuses connections across the many small ERPNext ca
 DEFAULTS = {
     "etp_url": "http://192.168.1.100:8081", "etp_user": "", "etp_pass": "",
     "erp_url": "http://localhost:8000", "erp_key": "", "erp_secret": "",
+    "device_field": "custom_device_id",  # Employee field holding the punching device's id
     "employee_field": "attendance_device_id",  # Employee field holding the ETP emp_code
     "shifts": "[]", "shift_names": "[]",  # Shift Types whose Last Sync of Checkin we move (JSON lists); the second is what "Load shifts" found
     "start_date": datetime.now().strftime("%Y-%m-%d"),  # first sync pulls from here
@@ -105,26 +106,28 @@ class ERPDown(Exception):
     """ERPNext unreachable / rejecting our credentials: not a problem with this one punch."""
 
 
-def active_employee(c, code):
-    """Employee id for a punch code, Active employees only (HRMS alone would also match someone who left). Cached per sync."""
+
+def active_employee(c, code, device):
+    """Employee id for a punch code AND device id, Active employees only (HRMS alone would also match someone who left). Cached per sync."""
     cache = c.setdefault("_emp", {})
-    if code not in cache:
+    key = (code, device)
+    if key not in cache:
         r = http.get(c["erp_url"].rstrip("/") + "/api/resource/Employee",
                      headers={"Authorization": f"token {c['erp_key']}:{c['erp_secret']}"},
-                     params={"filters": json.dumps([[c["employee_field"], "=", code], ["status", "=", "Active"]]),
+                     params={"filters": json.dumps([[c["employee_field"], "=", code], [c["device_field"], "=", device], ["status", "=", "Active"]]),
                              "fields": '["name"]', "limit_page_length": 1}, timeout=30)
         if not r.ok:
             raise ERPDown(f"Employee lookup HTTP {r.status_code}: {r.text[:300]}")
         data = r.json().get("data") or []
-        cache[code] = data[0]["name"] if data else None
-    return cache[code]
+        cache[key] = data[0]["name"] if data else None
+    return cache[key]
 
 
 def push(c, row):
     """-> (status, message, employee, employee_name, checkin_name)"""
-    emp = active_employee(c, row["emp_code"])
+    emp = active_employee(c, row["emp_code"], row["device"])
     if not emp:
-        return "error", f"No active Employee with {c['employee_field']} = {row['emp_code']}", None, None, None
+        return "error", f"No active Employee with {c['employee_field']} = {row['emp_code']} and {c['device_field']} = {row['device']}", None, None, None
     doc = {"employee": emp, "time": row["punch_time"], "log_type": row["log_type"], "device_id": row["device"]}
     for k in ("latitude", "longitude"):  # ERPNext derives geolocation and checks the shift-location radius from these
         if row[k] is not None:
@@ -249,7 +252,7 @@ def normalize(p, strict=False):
     lng = next((p[k] for k in ("LONGITUDE", "LNG", "LON", "LONG") if p.get(k) not in (None, "")), None)
     return {"tx_id": f"{code}|{t}|{typ}", "emp_code": code, "punch_time": t, "log_type": typ,
             "latitude": coord(lat, 90), "longitude": coord(lng, 180),
-            "device": p.get("TERMINAL_ALIAS") or p.get("TERMINAL_SN") or p.get("AREA_NAME") or "",
+            "device": p.get("TERMINAL_SN") or "",
             "name": " ".join(filter(None, [p.get("FIRST_NAME"), p.get("LAST_NAME")])).strip()}
 
 
@@ -335,7 +338,7 @@ def sync(trigger="manual", fetch=True, fetched=0):
             note, ok = (note + f" Push failed: {e}").strip()[:300], False
         if ok and not n["error"]:
             set_cfg(last_ok_sync=now())  # "last sync" on the dashboard: only when every punch got through
-        if fetch and ok and not n["error"] and not bad and json.loads(c["shifts"] or "[]"):  # whole window pulled (up to the end_time sent to Easy TimePro) and every punch is in ERPNext: report how far the chosen shifts are in
+        if fetch and ok and n["ok"] and not n["error"] and not bad and json.loads(c["shifts"] or "[]"):  # whole window pulled (up to the end_time sent to Easy TimePro) and every punch is in ERPNext: report how far the chosen shifts are in
             try:
                 upto = min(started, machines_synced_upto(c).strftime("%Y-%m-%d %H:%M:%S"))  # a machine that has not sent its punches for days holds the shifts back
                 note = f"{note} {update_shifts(c, upto)}".strip()[:300]
@@ -486,12 +489,15 @@ button:hover,.btn:hover{opacity:.9}button:disabled{opacity:.55;cursor:default}bu
 <label>Server address<input name=etp_url value="{{c.etp_url}}" placeholder="http://192.168.1.100:8081"></label>
 <label>Username<input name=etp_user value="{{c.etp_user}}" autocomplete=off></label>
 <label>Password<input type=password name=etp_pass autocomplete=new-password placeholder="{{'saved – leave blank to keep' if c.etp_pass}}"></label>
-<label>Start syncing from<input type=date name=start_date value="{{c.start_date}}"><small>If you change this date, the next sync pulls everything since then again. Punches already in ERPNext are skipped.</small></label></section>
+<label>Start syncing from<input type=date name=start_date value="{{c.start_date}}"><small>If you change this date, the next sync pulls everything since then again. Punches already in ERPNext are skipped.</small></label>
+<label>Last successful sync<input readonly value="{{c.last_ok_sync or 'never'}}"></label>
+<label>Last pull from Easy TimePro<input readonly value="{{c.last_sync or 'never'}}"></label></section>
 <section class=panel><div class=hd><img src="{{url_for('static',filename='erpnext.svg')}}" alt=""><h3>ERPNext</h3></div>
 <label>Site address<input name=erp_url value="{{c.erp_url}}" placeholder="http://localhost:8000"></label>
 <label>API key<input name=erp_key value="{{c.erp_key}}" autocomplete=off></label>
 <label>API secret<input type=password name=erp_secret autocomplete=new-password placeholder="{{'saved – leave blank to keep' if c.erp_secret}}"></label>
-<label>Employee field with the punch code<input name=employee_field value="{{c.employee_field}}"><small>The Easy TimePro employee code is matched to this field on the Employee.</small></label></section></div>
+<label>Employee field with the punch code<input name=employee_field value="{{c.employee_field}}"><small>The Easy TimePro employee code is matched to this field on the Employee.</small></label>
+<label>Employee field with the device id<input name=device_field value="{{c.device_field}}"><small>The device id of the punch is matched to this field on the Employee.</small></label></section></div>
 <section class=panel><h3>In / Out</h3>
 <label style="color:var(--ink)"><input type=checkbox name=alt_inout value=1 {{'checked' if c.alt_inout=='1'}} onchange="document.getElementById('gapbox').style.display=this.checked?'':'none'" style="width:auto;height:auto;vertical-align:-2px;margin-right:6px"><input type=hidden name=alt_inout value=0>Alternate IN / OUT<small style="color:var(--mut)">Ignore Easy TimePro's punch state and mark each person's punches of the day IN, OUT, IN, OUT… in time order.</small></label>
 <label id=gapbox style="{{'' if c.alt_inout=='1' else 'display:none'}}">Same In / Out within (minutes)<input type=number min=0 name=min_gap value="{{c.min_gap}}"><small>Punches by the same person within this many minutes of the first one get the same In / Out (09:00 In, 09:02 In, then the next punch after that is Out). Use 0 to switch it off.</small></label></section>

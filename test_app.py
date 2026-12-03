@@ -7,7 +7,7 @@ real_push = app.push
 
 def punch(code, t, state, **kw):
     return {'COMPANY_NAME': 'COMPANY', 'EMP_CODE': code, 'FIRST_NAME': 'XYZ', 'LAST_NAME': '', 'DEPT_NAME': 'Department',
-            'PUNCH_DATETIME': t, 'PUNCH_TIME': t[11:], 'PUNCH_STATE': state, 'TERMINAL_SN': '', 'TERMINAL_ALIAS': 'Gate', **kw}
+            'PUNCH_DATETIME': t, 'PUNCH_TIME': t[11:], 'PUNCH_STATE': state, 'TERMINAL_SN': 'Gate', **kw}
 
 n = app.normalize(punch('1234', '04-03-2024 09:00:00', 'Check In'))
 assert (n["tx_id"], n["punch_time"], n["log_type"], n["device"], n["name"]) == ("1234|2024-03-04 09:00:00|IN", "2024-03-04 09:00:00", "IN", "Gate", "XYZ"), n
@@ -209,8 +209,7 @@ assert report_run(ok_push, rows=good + [{"junk": 1}])[0].posts == []  # a punch 
 
 h, msg = report_run(ok_push, h=ShiftHttp(bad={"Day"}))  # one shift errors: the other is still reported, the sync itself is fine
 assert [p["shift"] for p in h.posts] == ["Day", "Night"] and "Last Sync of Checkin not updated for Day" in msg and app.cfg()["last_ok_sync"] != "", msg
-h, msg = report_run(ok_push, fresh=False)  # next run tries again
-assert [p["shift"] for p in h.posts] == ["Day", "Night"]
+assert report_run(ok_push, fresh=False)[0].posts == []  # nothing new reached ERPNext this run: the shifts are not touched
 
 # a machine that has been silent for days holds the shifts back: they are reported only as far as the slowest one
 h, msg = report_run(ok_push, h=ShiftHttp(terminals=FRESH + [{"alias": "Back door", "sn": "SN2", "last_activity": "2026-11-20T03:04:05"}]))
@@ -296,16 +295,16 @@ class FakeHttp:
         return type("R", (), {"ok": True, "json": lambda s: {"data": {"employee": "HR-EMP-1", "employee_name": "A", "name": "C1"}}})()
 
 
-c0 = {"erp_url": "http://x", "erp_key": "k", "erp_secret": "s", "employee_field": "attendance_device_id"}
+c0 = {"erp_url": "http://x", "erp_key": "k", "erp_secret": "s", "employee_field": "attendance_device_id", "device_field": "custom_device_id"}
 row = {"emp_code": "55", "punch_time": "2026-11-26 09:00:00", "device": "G", "log_type": "IN", "latitude": 23.5, "longitude": 72.5}
 app.http = FakeHttp([{"name": "HR-EMP-1"}])
 assert real_push(c0, row)[0] == "ok" and real_push(c0, row)[0] == "ok" and app.http.gets == 1
-assert app.http.filters == [["attendance_device_id", "=", "55"], ["status", "=", "Active"]]
+assert app.http.filters == [["attendance_device_id", "=", "55"], ["custom_device_id", "=", "G"], ["status", "=", "Active"]]
 url, p = app.http.posted[0]
 assert url == "http://x/api/resource/Employee Checkin"  # same request as the old sync script
 assert p == {"employee": "HR-EMP-1", "time": "2026-11-26 09:00:00", "log_type": "IN", "device_id": "G", "latitude": 23.5, "longitude": 72.5}, p
 assert real_push(dict(c0), {**row, "punch_time": "2020-08-20 16:32:00", "latitude": None, "longitude": None})[0] == "ok"
 assert app.http.posted[-1][1] == {"employee": "HR-EMP-1", "time": "2020-08-20 16:32:00", "log_type": "IN", "device_id": "G"}  # no coordinates: no keys
 app.http = FakeHttp([])
-assert real_push(dict(c0, _emp={}), row)[:2] == ("error", "No active Employee with attendance_device_id = 55")
+assert real_push(dict(c0, _emp={}), row)[:2] == ("error", "No active Employee with attendance_device_id = 55 and custom_device_id = G")
 print("OK active + geo")

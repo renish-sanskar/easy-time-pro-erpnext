@@ -12,9 +12,9 @@ A small Flask app that pulls attendance punches from **Easy TimePro** and adds t
 ## Requirements
 
 - Python 3 (tested on 3.14)
-- ERPNext with the **HRMS** app (the app calls `hrms.hr.doctype.employee_checkin.employee_checkin.add_log_based_on_employee_field`)
+- ERPNext with the **HRMS** app (the app creates Employee Checkins through the standard `/api/resource/Employee Checkin` call)
 - An ERPNext API key and secret for a user who can create Employee Checkins
-- Each Employee has the Easy TimePro employee code in a field (default `attendance_device_id`)
+- Each Employee has the Easy TimePro employee code in a field (default `attendance_device_id`) and the serial number of the machine in a second field (default `custom_device_id`, label **Device ID**)
 
 ## Run it
 
@@ -37,11 +37,14 @@ Then open http://localhost:5000 and fill in **Settings**:
 | Easy TimePro address, username, password | Where punches are pulled from |
 | Start syncing from | First sync pulls from this date. Changing it re-pulls from the new date |
 | ERPNext address, API key, API secret | Where Employee Checkins are created |
-| Employee field | The Employee field that holds the Easy TimePro code |
+| Employee field with the punch code | The Employee field that holds the Easy TimePro code (default `attendance_device_id`) |
+| Employee field with the device id | The Employee field that holds the machine's serial number (default `custom_device_id`) |
 | Auto sync, run every N minutes | Scheduled syncing |
 | Re-read the last N days | Each sync also re-reads N days before the last sync (default 1), to catch punches that reached Easy TimePro late, for example from a machine that was offline. Set it to at least the number of days a machine can stay offline. Stored punches are skipped, so nothing is pushed twice. 0 turns it off |
 
 Use **Save and test connections** to check both logins.
+
+**Last successful sync** and **Last pull from Easy TimePro** are shown in Settings too. They are read only.
 
 ### Start with Windows
 
@@ -52,9 +55,13 @@ Right-click `install_windows.bat` and choose **Run as administrator**. It create
 The app reads punches in this shape (keys are case-insensitive):
 
     {"EMP_CODE": "1234", "FIRST_NAME": "XYZ", "PUNCH_DATETIME": "04-03-2024 09:00:00",
-     "PUNCH_STATE": "Check In", "TERMINAL_ALIAS": "Gate-1"}
+     "PUNCH_STATE": "Check In", "TERMINAL_SN": "Gate-1"}
 
 `PUNCH_DATETIME` is `DD-MM-YYYY HH:MM:SS`. States ending in "In" (Check In, Break In, Overtime In) become IN, the rest become OUT. A punch is identified by employee code, time and type, so the same punch is never stored twice.
+
+## Device id
+
+The device id of a punch is the machine's serial number, `TERMINAL_SN`. Nothing else is used: if the punch has no `TERMINAL_SN`, the device id is empty. Before a punch is pushed, the app looks for an **Active** Employee whose punch-code field equals `EMP_CODE` **and** whose device-id field equals `TERMINAL_SN`, so the Employee's **Device ID** must hold the machine's serial number exactly. The same value is sent as `device_id` of the Employee Checkin. The device id of every punch is shown in the **Device** column of the Punches list.
 
 To pull from the server, the app uses `POST /jwt-api-token-auth/` for a token and `GET /iclock/api/transactions/` with `start_time`, `end_time` and `page` parameters. These paths follow the ZKBio Time style API and may differ on your version. If so, change `fetch_punches` in `app.py`.
 
@@ -66,7 +73,7 @@ In **Settings → Shift Types to update**, the Shift Types of the ERPNext site a
 
 The time reported is the sync time, or the oldest **last activity** of the Easy TimePro machines (`/iclock/api/terminals/`) if that is older, so a machine that has not sent its punches for days is not missed. If a machine has no last activity (or none is listed), nothing is reported and the run's note says why. Unticking a shift and saving removes this app's `easytimepro:<shift>` row from Frappe's Device Sync, so it stops holding that shift back.
 
-Nothing is updated if the pull or a push failed, a punch was unreadable, or no shift is selected. A failed update shows in the run's note and `app.log`; the next sync tries again. The API user needs the HR Manager (or System Manager) role. The time is this PC's local time, so the PC's time zone must match the ERPNext site's.
+Shifts are updated only in a sync in which at least one punch was actually pushed to ERPNext. A sync with no new punches leaves **Last Sync of Checkin** as it is. Also nothing is updated if the pull or a push failed, a punch was unreadable, or no shift is selected. A failed update shows in the run's note and `app.log`; the next sync tries again. The API user needs the HR Manager (or System Manager) role. The time is this PC's local time, so the PC's time zone must match the ERPNext site's.
 
 ## Tests
 
@@ -84,7 +91,7 @@ Nothing is updated if the pull or a push failed, a punch was unreadable, or no s
 - Required: `EMP_CODE` and `PUNCH_DATETIME` (or `PUNCH_TIME`).
 - `PUNCH_STATE` (or `LOG_TYPE`) must be `IN` or `OUT` here. Anything else makes the punch unreadable. The pull from Easy TimePro itself still understands its codes (`Check In`, `Break Out`, `0`..`5`).
 - Optional: `LATITUDE` (`LAT`, -90 to 90) and `LONGITUDE` (`LNG`, `LON`, `LONG`, -180 to 180). They are stored, shown in the Punches list and CSV, and sent to ERPNext, which fills in the Geolocation and checks the Shift Location radius when "Allow geolocation tracking" is on in HR Settings.
-- A punch is matched only to an Active Employee. Unknown or inactive codes show as Failed and are retried on every sync.
+- A punch is matched only to an Active Employee with that code and that device id. Unknown or inactive codes, or a wrong serial number, show as Failed and are retried on every sync.
 - The reply is `{"received": n, "new": n, "unreadable": n}`.
 
 ## License
